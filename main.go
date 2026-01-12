@@ -1,17 +1,34 @@
 package main
 
 import (
-	"fmt"
 	"math/rand"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
-var urlStore = make(map[string]string)
+type ShortURL struct {
+	gorm.Model
+	ShortID     string `gorm:"uniqueIndex"`
+	OriginalURL string
+	Hits        int
+}
 
 type ShortenReq struct {
 	URL string `json:"url" binding:"required"`
+}
+
+var db *gorm.DB
+
+func initDB() {
+	var err error
+	db, err = gorm.Open(sqlite.Open("shorten.db"), &gorm.Config{})
+	if err != nil {
+		panic("failed to connect database")
+	}
+	db.AutoMigrate(&ShortURL{})
 }
 
 // 3. 랜덤 문자열 생성기 (8자리)
@@ -25,6 +42,7 @@ func generateShortID() string {
 }
 
 func main() {
+	initDB()
 	r := gin.Default()
 
 	// 2. 라우팅 정의
@@ -37,26 +55,50 @@ func main() {
 		}
 
 		shortID := generateShortID()
-		urlStore[shortID] = req.URL
+		newURL := ShortURL{
+			ShortID:     shortID,
+			OriginalURL: req.URL,
+			Hits:        0,
+		}
+		if result := db.Create(&newURL); result.Error != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "URL 저장 실패"})
+			return
+		}
 
-		shortURL := "http://localhost:8080/" + shortID
 		c.JSON(http.StatusOK, gin.H{
-			"short_url":    shortURL,
-			"original_url": req.URL,
+			"short_url": "http://localhost:8080/" + shortID,
 		})
 	})
 
 	// [GET] 리다이렉트
 	r.GET("/:shortID", func(c *gin.Context) {
 		shortID := c.Param("shortID")
-		fmt.Println("shortID", shortID)
-		if originalURL, exists := urlStore[shortID]; exists {
-			fmt.Println("originalURL", originalURL)
-			fmt.Println("exists", exists)
-			c.Redirect(http.StatusFound, originalURL)
-		} else {
+		var url ShortURL
+
+		if err := db.Where("short_id = ?", shortID).First(&url).Error; err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "존재하지 않는 URL입니다"})
+			return
 		}
+
+		go func() {
+			db.Model(&url).Update("hits", gorm.Expr("hits + ?", 1))
+		}()
+
+		c.Redirect(http.StatusFound, url.OriginalURL)
+	})
+
+	r.GET("/stats/:shortID", func(c *gin.Context) {
+		shortID := c.Param("shortID")
+		var url ShortURL
+		if err := db.Where("short_id = ?", shortID).First(&url).Error; err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "존재하지 않는 URL입니다"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"short_id":   url.ShortID,
+			"hits":       url.Hits,
+			"created_at": url.CreatedAt, // 생성 시간도 확인 가능!
+		})
 	})
 
 	r.Run(":8080")
